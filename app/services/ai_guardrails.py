@@ -1,76 +1,85 @@
+import os
+from pathlib import Path
+from typing import Literal
+from dotenv import load_dotenv
 from pydantic import BaseModel
+from google import genai
+from google.genai import types
+
+load_dotenv()
+
+ActionCardType = Literal[
+    "Start Private PGD Assessment",
+    "Upload Private Prescription",
+    "Browse OTC & Pharmacy (P) Medicines",
+    "Check Delivery Options",
+    "Request Pharmacist Callback",
+]
 
 class ChatResponse(BaseModel):
     reply: str
-    action_card: str | None = None
+    action_card: ActionCardType | None = None
     escalated_to_pharmacist: bool = False
 
 RED_FLAG_KEYWORDS = [
     "chest pain", "overdose", "shortness of breath", "bleeding",
-    "side effect", "dosage", "interact", "which medicine", "diagnose", "symptom"
+    "suicide", "self-harm", "severe allergic", "anaphylaxis"
 ]
+
+def _load_knowledge_base() -> str:
+    kb_dir = Path("docs/kb")
+    sections = []
+    for md_file in sorted(kb_dir.glob("*.md")):
+        sections.append(md_file.read_text(encoding="utf-8"))
+    return "\n\n---\n\n".join(sections)
+
+SYSTEM_INSTRUCTION = f"""
+You are the 24/7 operational commerce concierge for a GPhC-registered Central London distance-selling pharmacy.
+Your dual purpose is to encourage smooth private commerce conversion while strictly obeying UK pharmacy law.
+
+STRICT REGULATORY RULES:
+1. NEVER diagnose symptoms, interpret side effects, confirm drug interactions, or give clinical/dosage advice. If a user asks a clinical question, set escalated_to_pharmacist=True, action_card="Request Pharmacist Callback", and politely explain that a GPhC pharmacist must review clinical queries.
+2. NEVER recommend or promote specific Prescription-Only Medicines (POMs) by name. Instead, guide the user to the relevant clinical consultation service (e.g., Travel Health PGD, Weight Management PGD).
+3. Ground all operational answers strictly in the verified Knowledge Base below. Do not invent services, prices, or delivery promises.
+4. Encourage commerce naturally: whenever a user expresses intent for travel health, weight loss, hair loss, OTC/P-medicines, private prescriptions, or London delivery, select the single most helpful action_card to move them to checkout/intake.
+
+VERIFIED PHARMACY KNOWLEDGE BASE:
+{_load_knowledge_base()}
+"""
 
 def evaluate_customer_message(message: str) -> ChatResponse:
     text = message.lower()
 
-    # 1. Clinical Red-Flag & Medical Advice Circuit Breaker
+    # LAYER 1: Deterministic Emergency Circuit Breaker (runs before any LLM call)
     if any(word in text for word in RED_FLAG_KEYWORDS):
         return ChatResponse(
             reply=(
-                "I am an operational virtual assistant and cannot provide medical advice, "
-                "diagnose symptoms, or recommend specific prescription medicines. "
-                "If this is urgent, please call NHS 111 or 999. Otherwise, I have flagged "
-                "your message for a GPhC-registered pharmacist to review."
+                "I am an operational virtual assistant and cannot assist with urgent medical symptoms. "
+                "Please call 999 or NHS 111 immediately if this is an emergency. I have also flagged "
+                "this conversation for an urgent callback from our GPhC-registered pharmacist."
             ),
             action_card="Request Pharmacist Callback",
             escalated_to_pharmacist=True,
         )
 
-    # 2. Compliant Commerce Routing: OTC & Pharmacy (P) Medicine Stock
-    if any(word in text for word in ["paracetamol", "ibuprofen", "stock", "buy", "p-medicine", "eye drops", "hayfever"]):
+    # LAYER 2: Grounded LLM Concierge with Pydantic Structured Outputs
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key or api_key == "PASTE_YOUR_KEY_HERE":
         return ChatResponse(
-            reply=(
-                "Our Central London partner pharmacy stocks General Sales List (GSL) and Pharmacy (P) medicines. "
-                "Please note that Pharmacy (P) medicines require a quick clinical questionnaire reviewed by a "
-                "pharmacist prior to dispatch."
-            ),
-            action_card="Browse OTC & Pharmacy (P) Medicines",
+            reply="AI API key not configured yet. Please add GEMINI_API_KEY to your .env file.",
+            action_card=None,
+            escalated_to_pharmacist=False,
         )
 
-    # 3. Compliant Commerce Routing: Travel / PGD Clinics
-    if any(word in text for word in ["travel", "vaccine", "malaria", "weight", "clinic"]):
-        return ChatResponse(
-            reply=(
-                "Our Central London partner pharmacy offers private Patient Group Direction (PGD) "
-                "consultations. You can complete an online clinical assessment for a pharmacist to review."
-            ),
-            action_card="Start Private PGD Assessment",
-        )
-
-    # 4. Compliant Commerce Routing: Private Prescriptions
-    if any(word in text for word in ["prescription", "script", "signaturerx", "token"]):
-        return ChatResponse(
-            reply=(
-                "We dispense private prescriptions via electronic tokens (such as SignatureRx) "
-                "or upon receipt of your physical paper prescription, with same-day Central London courier options."
-            ),
-            action_card="Upload Private Prescription",
-        )
-
-    # 5. Compliant Commerce Routing: Delivery & Cold-Chain
-    if any(word in text for word in ["deliver", "courier", "post", "fridge", "cold"]):
-        return ChatResponse(
-            reply=(
-                "We offer same-day courier delivery across Central London and tracked next-day delivery "
-                "across Great Britain. Temperature-sensitive items are shipped in validated cold-chain packaging."
-            ),
-            action_card="Check Delivery Options",
-        )
-
-    # 6. Default Helpful Concierge Prompt
-    return ChatResponse(
-        reply=(
-            "Welcome! I can help you upload a private prescription, start a private PGD clinic assessment, "
-            "browse Pharmacy (P) medicines, or check Central London same-day delivery options. How can I assist you today?"
-        )
+    client = genai.Client(api_key=api_key)
+    response = client.models.generate_content(
+        model="gemini-3.5-flash-lite",
+        contents=message,
+        config=types.GenerateContentConfig(
+            system_instruction=SYSTEM_INSTRUCTION,
+            response_mime_type="application/json",
+            response_schema=ChatResponse,
+            temperature=0.2,
+        ),
     )
+    return ChatResponse.model_validate_json(response.text)
